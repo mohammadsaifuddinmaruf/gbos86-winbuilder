@@ -1,6 +1,6 @@
 # gbOS86 Builder for macOS v0.1.2
 
-First macOS build of gbos86-winbuilder (based on upstream v0.1.2).
+macOS build of gbos86-winbuilder (based on upstream v0.1.2).
 
 ## Download
 
@@ -13,7 +13,7 @@ First macOS build of gbos86-winbuilder (based on upstream v0.1.2).
 3. Click **Continue**. The app downloads the gbOS86 files and builds `gbOS86-<date>.img` in the folder shown in the app. You can change the output folder with **Change output & cache directory**.
 4. The `overlay/` folder is bundled inside the app (`Contents/Resources/overlay`) and is applied automatically.
 
-The output `.img` is the same bootable gbOS86 USB installer image that the Windows build makes. The build needs 15–25 GB of free disk space and an internet connection.
+The output `.img` is the same bootable gbOS86 USB installer image that the Windows build makes. The build needs about 25 GB of free disk space and an internet connection.
 
 ## macOS changes from upstream
 
@@ -22,10 +22,13 @@ The output `.img` is the same bootable gbOS86 USB installer image that the Windo
 - "I need help" opens the issue tracker and "Open output folder" opens Finder with `open` instead of Windows tools.
 - App bundle finds the bundled `overlay/` folder in `Contents/Resources/overlay`.
 - Default output folder is the user's home folder when the app is started from Finder.
+- File copies use a plain read/write stream. This fixes "Operation not permitted (os error 1)" when the output folder is on a macFUSE volume (for example, some external drives).
+- Optional command line mode for testing: `gbOS86 Builder.app/Contents/MacOS/gbos86-winbuilder --headless <output-folder>` runs the same build pipeline and prints the log to the terminal.
 - New `packaging/macos/` folder: app bundle script, `Info.plist`, icon generator and `.icns` icon.
 
 ## Checks done before publish
 
-- Built a release binary for x86_64-apple-darwin and aarch64-apple-darwin and combined them with `lipo`.
-- The app binary starts and stays open on the build machine (macOS 26.6.1, Intel x86_64).
-- The full image build (downloading 7.7 GB recovery and writing the image) was not run here.
+- Full build ran on macOS 26.6.1 (Intel x86_64) and passed: repo download, Google recovery download (7.44 GB), all payload downloads and SHA-256 checks, `super.img` packing (6 partitions, 3.79 GB) and `super.layout`, GPT + FAT32 image write.
+- The final `gbOS86-20261225.img` (6,712,983,552 bytes) mounts read-only on macOS with an EFI partition (contains `EFI/BOOT/BOOTX64.EFI`) and a GBOS partition (contains `super.img`, `super.layout`, `busybox`, `hook.sh`, `patched/libhoudini.so`, `firmware/iwlwifi-Qu-c0-jf-b0-77.ucode`).
+- Step 1 (repo extract + overlay) was tested on a macFUSE drive after the copy fix.
+- The image was not booted on real gbOS86 hardware in this test.
