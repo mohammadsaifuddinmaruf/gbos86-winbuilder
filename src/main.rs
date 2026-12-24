@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod downloader;
 mod extractor;
@@ -43,7 +43,7 @@ pub struct WinBuilderApp {
 
 impl Default for WinBuilderApp {
     fn default() -> Self {
-        let default_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let default_dir = default_output_dir();
         Self {
             step: Step::Confirm,
             output_dir: default_dir,
@@ -325,12 +325,29 @@ impl WinBuilderApp {
     }
 }
 
+fn default_output_dir() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        if cfg!(windows) || cwd != Path::new("/") {
+            return cwd;
+        }
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub fn find_overlay_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors().skip(1) {
             let cand = ancestor.join("overlay");
             if cand.is_dir() {
                 return Some(cand);
+            }
+            if ancestor.file_name().and_then(|n| n.to_str()) == Some("Contents") {
+                let res_cand = ancestor.join("Resources").join("overlay");
+                if res_cand.is_dir() {
+                    return Some(res_cand);
+                }
             }
         }
     }

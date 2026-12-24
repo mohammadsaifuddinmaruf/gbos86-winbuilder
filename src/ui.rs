@@ -79,16 +79,72 @@ fn find_custom_font_bytes() -> Option<Vec<u8>> {
         }
     }
 
-    let win_fonts = [
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\calibri.ttf",
-    ];
-    for path in win_fonts {
+    let ui_fonts: &[&str] = if cfg!(windows) {
+        &[
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\calibri.ttf",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ]
+    };
+    for path in ui_fonts {
         if let Ok(bytes) = fs::read(PathBuf::from(path)) {
             return Some(bytes);
         }
     }
     None
+}
+
+fn find_mono_font_bytes() -> Option<Vec<u8>> {
+    let mono_fonts: &[&str] = if cfg!(windows) {
+        &[r"C:\Windows\Fonts\consola.ttf"]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        ]
+    };
+    for path in mono_fonts {
+        if let Ok(bytes) = fs::read(PathBuf::from(path)) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn open_in_default_browser(url: &str) {
+    if cfg!(windows) {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", url])
+            .spawn();
+    } else if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    } else {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn open_folder(path: &std::path::Path) {
+    if cfg!(windows) {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    } else if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    } else {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -103,7 +159,7 @@ fn setup_fonts(ctx: &egui::Context) {
         }
     }
 
-    if let Ok(mono_bytes) = fs::read(r"C:\Windows\Fonts\consola.ttf") {
+    if let Some(mono_bytes) = find_mono_font_bytes() {
         fonts
             .font_data
             .insert("google_mono".to_owned(), FontData::from_owned(mono_bytes));
@@ -836,13 +892,7 @@ fn render_sidebar(app: &WinBuilderApp, ctx: &egui::Context, ui: &mut egui::Ui) {
         ctx.set_cursor_icon(CursorIcon::PointingHand);
     }
     if help_resp.clicked() {
-        let _ = std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "start",
-                "https://github.com/MrGetAccess/gbos86-winbuilder/issues",
-            ])
-            .spawn();
+        open_in_default_browser("https://github.com/MrGetAccess/gbos86-winbuilder/issues");
     }
 }
 
@@ -1068,9 +1118,7 @@ fn render_main_content(
 
             ui.horizontal(|ui| {
                 if plum_underlined_link(ctx, ui, "Open output folder").clicked() {
-                    let _ = std::process::Command::new("explorer")
-                        .arg(&app.output_dir)
-                        .spawn();
+                    open_folder(&app.output_dir);
                 }
                 ui.add_space(14.0);
                 render_copy_log_button(app, ctx, prefs, ui);

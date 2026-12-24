@@ -1,3 +1,4 @@
+#![allow(unused_imports)]
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -5,6 +6,7 @@ use std::path::Path;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
+    #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let assets_dir = Path::new("assets");
         let _ = fs::create_dir_all(assets_dir);
@@ -21,6 +23,7 @@ fn main() {
     }
 }
 
+#[cfg(windows)]
 fn generate_dot_matrix_ico(path: &Path) -> std::io::Result<()> {
     let sizes: [u32; 4] = [16, 32, 48, 256];
     let mut png_blobs: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -71,6 +74,7 @@ fn generate_dot_matrix_ico(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn render_dot_matrix_rgba(size: usize) -> Vec<u8> {
     let mut rgba = vec![0u8; size * size * 4];
     let scale = size as f32 / 64.0;

@@ -90,3 +90,19 @@ Clone the repository and compile a release binary using Cargo:
 git clone https://github.com/MrGetAccess/gbos86-winbuilder.git
 cd gbos86-winbuilder
 cargo build --release
+```
+
+## macOS Build
+
+The same source also builds and runs on macOS. The builder produces the same
+`gbOS86-<date>.img` disk image on a Mac.
+
+```bash
+git clone https://github.com/mohammadsaifuddinmaruf/gbos86-winbuilder.git
+cd gbos86-winbuilder
+cargo build --release
+packaging/macos/package.sh
+```
+
+The script creates `dist/gbOS86 Builder.app` and a zip archive of the app.
+The app bundles the `overlay/` folder in `Contents/Resources/overlay`.
