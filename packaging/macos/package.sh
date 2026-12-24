@@ -39,7 +39,7 @@ fi
 # Ad-hoc sign so macOS Gatekeeper accepts the local bundle better
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 
-ZIP="$DIST/gbos86-winbuilder-macos-$1.zip"
+ZIP="$DIST/gbos86-winbuilder-macos-${1:-local}.zip"
 rm -f "$ZIP"
 ( cd "$DIST" && ditto -c -k --keepParent "$APP_NAME.app" "$ZIP" )
 echo "Created $ZIP"
