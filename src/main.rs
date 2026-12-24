@@ -11,7 +11,7 @@ use downloader::{download_and_verify, DownloadSpec};
 use reqwest::blocking::Client;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -68,15 +68,27 @@ impl WinBuilderApp {
         let out_dir = self.output_dir.clone();
 
         thread::spawn(move || {
-            let run = || -> Result<PathBuf> {
-                let (prog_tx, prog_rx) = mpsc::channel::<String>();
-                let fwd_tx = tx.clone();
-                thread::spawn(move || {
-                    while let Ok(msg) = prog_rx.recv() {
-                        let _ = fwd_tx.send(BuildMsg::Progress(msg));
-                    }
-                });
+            let (prog_tx, prog_rx) = mpsc::channel::<String>();
+            let fwd_tx = tx.clone();
+            thread::spawn(move || {
+                while let Ok(msg) = prog_rx.recv() {
+                    let _ = fwd_tx.send(BuildMsg::Progress(msg));
+                }
+            });
 
+            match run_build_pipeline(out_dir, prog_tx) {
+                Ok(path) => {
+                    let _ = tx.send(BuildMsg::Completed(path));
+                }
+                Err(e) => {
+                    let _ = tx.send(BuildMsg::Failed(format!("{:#}", e)));
+                }
+            }
+        });
+    }
+}
+
+pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Result<PathBuf> {
                 let client = Client::builder()
                     .user_agent("gbos86-winbuilder/0.1")
                     .build()?;
@@ -311,18 +323,6 @@ impl WinBuilderApp {
                 // Step 7: Done
                 let _ = prog_tx.send("[Step 7/7] Finished! Image is ready to flash.".into());
                 Ok(final_img)
-            };
-
-            match run() {
-                Ok(path) => {
-                    let _ = tx.send(BuildMsg::Completed(path));
-                }
-                Err(e) => {
-                    let _ = tx.send(BuildMsg::Failed(format!("{:#}", e)));
-                }
-            }
-        });
-    }
 }
 
 fn default_output_dir() -> PathBuf {
@@ -402,7 +402,14 @@ fn apply_custom_overlay(usb_stage: &Path, prog_tx: &mpsc::Sender<String>) -> Res
     }
     let dst_patched_dir = usb_stage.join("patched");
     fs::create_dir_all(&dst_patched_dir)?;
-    fs::copy(&src_houdini, dst_patched_dir.join("libhoudini.so"))?;
+    let dst_houdini = dst_patched_dir.join("libhoudini.so");
+    copy_file(&src_houdini, &dst_houdini).with_context(|| {
+        format!(
+            "Failed to copy {} to {}",
+            src_houdini.display(),
+            dst_houdini.display()
+        )
+    })?;
 
     let src_hook = overlay.join("hook.sh");
     if !src_hook.is_file() {
@@ -418,7 +425,14 @@ fn apply_custom_overlay(usb_stage: &Path, prog_tx: &mpsc::Sender<String>) -> Res
     }
     let dst_firmware_dir = usb_stage.join("firmware");
     fs::create_dir_all(&dst_firmware_dir)?;
-    fs::copy(&src_ucode, dst_firmware_dir.join(ucode_name))?;
+    let dst_ucode = dst_firmware_dir.join(ucode_name);
+    copy_file(&src_ucode, &dst_ucode).with_context(|| {
+        format!(
+            "Failed to copy {} to {}",
+            src_ucode.display(),
+            dst_ucode.display()
+        )
+    })?;
 
     let _ = prog_tx.send(
         "Applied custom overlay: patched/libhoudini.so, hook.sh & firmware/iwlwifi-Qu-c0-jf-b0-77.ucode"
@@ -539,6 +553,17 @@ fn unpack_tar_xz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
+    // Use a plain read/write stream copy instead of std::fs::copy.
+    // std::fs::copy uses macOS copyfile(), which fails with EPERM on some
+    // FUSE volumes (for example macFUSE) and leaves a 0-byte destination.
+    let mut input = File::open(src)?;
+    let mut output = File::create(dst)?;
+    let copied = io::copy(&mut input, &mut output)?;
+    output.flush()?;
+    Ok(copied)
+}
+
 fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -547,7 +572,7 @@ fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
         if ty.is_dir() {
             copy_dir_all(&entry.path(), &dst.join(entry.file_name()))?;
         } else {
-            fs::copy(entry.path(), dst.join(entry.file_name()))?;
+            copy_file(&entry.path(), &dst.join(entry.file_name()))?;
         }
     }
     Ok(())
@@ -653,5 +678,30 @@ fn extract_busybox_from_deb(deb_path: &Path, out_bin: &Path) -> Result<()> {
 }
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("--headless") {
+        let out_dir = args
+            .get(1)
+            .map(PathBuf::from)
+            .unwrap_or_else(default_output_dir);
+        let (tx, rx) = mpsc::channel::<String>();
+        let printer = thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                println!("{}", msg);
+            }
+        });
+        let res = run_build_pipeline(out_dir, tx);
+        let _ = printer.join();
+        match res {
+            Ok(path) => {
+                println!("[DONE] Image ready: {}", path.display());
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[ERROR] {:#}", e);
+                std::process::exit(1);
+            }
+        }
+    }
     ui::run_app()
 }
