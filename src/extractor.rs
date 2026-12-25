@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Instant;
@@ -73,7 +74,9 @@ pub fn build_super_from_recovery_zip(
     super_out_path: &Path,
     layout_out_path: &Path,
     progress_tx: &Sender<String>,
+    pause: &AtomicBool,
 ) -> Result<()> {
+    crate::check_pause(pause)?;
     let _ = progress_tx.send("Locating raw Deflate stream inside recovery.zip...".into());
 
     let (data_start, compressed_size, uncompressed_size, method) = {
@@ -122,7 +125,7 @@ pub fn build_super_from_recovery_zip(
     let start_time = Instant::now();
 
     // 1. Read primary GPT header at LBA 1 (offset 512)
-    skip_bytes(&mut stream, &mut pos, 512, start_time, progress_tx)?;
+    skip_bytes(&mut stream, &mut pos, 512, start_time, progress_tx, pause)?;
     let mut gpt_hdr = [0u8; 92];
     read_exact_tracked(&mut stream, &mut pos, &mut gpt_hdr)?;
     if &gpt_hdr[0..8] != b"EFI PART" {
@@ -133,7 +136,7 @@ pub fn build_super_from_recovery_zip(
     let num_entries = u32::from_le_bytes(gpt_hdr[80..84].try_into()?) as usize;
     let entry_size = u32::from_le_bytes(gpt_hdr[84..88].try_into()?) as usize;
 
-    skip_bytes(&mut stream, &mut pos, entries_lba * 512, start_time, progress_tx)?;
+    skip_bytes(&mut stream, &mut pos, entries_lba * 512, start_time, progress_tx, pause)?;
     let mut entry_buf = vec![0u8; entry_size];
     let mut found_super = None;
 
@@ -162,7 +165,7 @@ pub fn build_super_from_recovery_zip(
     ));
 
     // 2. Read LpMetadataGeometry at super_off + 4096
-    skip_bytes(&mut stream, &mut pos, super_off + 4096, start_time, progress_tx)?;
+    skip_bytes(&mut stream, &mut pos, super_off + 4096, start_time, progress_tx, pause)?;
     let mut geom = [0u8; 52];
     read_exact_tracked(&mut stream, &mut pos, &mut geom)?;
     let magic = u32::from_le_bytes(geom[0..4].try_into()?);
@@ -172,7 +175,7 @@ pub fn build_super_from_recovery_zip(
 
     // 3. Read LpMetadataHeader at super_off + 12288
     let hdr_offset = super_off + 4096 * 3;
-    skip_bytes(&mut stream, &mut pos, hdr_offset, start_time, progress_tx)?;
+    skip_bytes(&mut stream, &mut pos, hdr_offset, start_time, progress_tx, pause)?;
     let mut hdr = [0u8; 128];
     read_exact_tracked(&mut stream, &mut pos, &mut hdr)?;
     let hdr_magic = u32::from_le_bytes(hdr[0..4].try_into()?);
@@ -190,7 +193,7 @@ pub fn build_super_from_recovery_zip(
     let ext_off = u32::from_le_bytes(hdr[92..96].try_into()?) as usize;
     let ext_ent_sz = u32::from_le_bytes(hdr[100..104].try_into()?) as usize;
 
-    skip_bytes(&mut stream, &mut pos, hdr_offset + hdr_size, start_time, progress_tx)?;
+    skip_bytes(&mut stream, &mut pos, hdr_offset + hdr_size, start_time, progress_tx, pause)?;
     let mut tables = vec![0u8; tables_size];
     read_exact_tracked(&mut stream, &mut pos, &mut tables)?;
 
@@ -390,38 +393,54 @@ pub fn build_super_from_recovery_zip(
         Ok(())
     });
 
-    for p in placed {
-        let _ = progress_tx.send(format!(
-            "Seeking to {} at {:.2} GB...",
-            p.name,
-            p.source_offset_bytes as f64 / 1_073_741_824.0
-        ));
-        skip_bytes(&mut stream, &mut pos, p.source_offset_bytes, start_time, progress_tx)?;
+    let stream_result: Result<()> = (|| {
+        for p in placed {
+            crate::check_pause(pause)?;
+            let _ = progress_tx.send(format!(
+                "Seeking to {} at {:.2} GB...",
+                p.name,
+                p.source_offset_bytes as f64 / 1_073_741_824.0
+            ));
+            skip_bytes(&mut stream, &mut pos, p.source_offset_bytes, start_time, progress_tx, pause)?;
 
-        let _ = progress_tx.send(format!(
-            "Streaming {} ({:.1} MB)...",
-            p.name,
-            p.size_bytes as f64 / 1_048_576.0
-        ));
+            let _ = progress_tx.send(format!(
+                "Streaming {} ({:.1} MB)...",
+                p.name,
+                p.size_bytes as f64 / 1_048_576.0
+            ));
 
-        let mut remaining = p.size_bytes;
-        let mut cur_dst = p.dest_offset_bytes;
-        while remaining > 0 {
-            let to_read = remaining.min(4 * 1024 * 1024) as usize;
-            let mut chunk = vec![0u8; to_read];
-            read_exact_tracked(&mut stream, &mut pos, &mut chunk)?;
-            write_tx
-                .send((cur_dst, chunk))
-                .map_err(|_| anyhow::anyhow!("Disk writer thread exited unexpectedly"))?;
-            cur_dst += to_read as u64;
-            remaining -= to_read as u64;
+            let mut remaining = p.size_bytes;
+            let mut cur_dst = p.dest_offset_bytes;
+            while remaining > 0 {
+                crate::check_pause(pause)?;
+                let to_read = remaining.min(4 * 1024 * 1024) as usize;
+                let mut chunk = vec![0u8; to_read];
+                read_exact_tracked(&mut stream, &mut pos, &mut chunk)?;
+                write_tx
+                    .send((cur_dst, chunk))
+                    .map_err(|_| anyhow::anyhow!("Disk writer thread exited unexpectedly"))?;
+                cur_dst += to_read as u64;
+                remaining -= to_read as u64;
+            }
         }
-    }
+        Ok(())
+    })();
 
     drop(write_tx);
-    writer_handle
+    let writer_result = writer_handle
         .join()
-        .map_err(|_| anyhow::anyhow!("Disk writer thread panicked"))??;
+        .map_err(|_| anyhow::anyhow!("Disk writer thread panicked"))?;
+
+    if let Err(e) = stream_result {
+        let _ = writer_result;
+        if crate::is_paused(&e) {
+            let _ = std::fs::remove_file(super_out_path);
+            let _ = std::fs::remove_file(layout_out_path);
+            let _ = progress_tx.send("Paused super.img packing. Partial files were removed.".into());
+        }
+        return Err(e);
+    }
+    writer_result?;
 
     Ok(())
 }
@@ -438,6 +457,7 @@ fn skip_bytes<R: Read>(
     target_pos: u64,
     start_time: Instant,
     progress_tx: &Sender<String>,
+    pause: &AtomicBool,
 ) -> Result<()> {
     if target_pos < *pos {
         bail!("Stream seek backwards requested ({} < {})", target_pos, *pos);
@@ -447,6 +467,7 @@ fn skip_bytes<R: Read>(
     let mut last_report_100mb = *pos / (100 * 1024 * 1024);
 
     while to_skip > 0 {
+        crate::check_pause(pause)?;
         let chunk = to_skip.min(sink.len() as u64) as usize;
         let n = reader.read(&mut sink[..chunk])?;
         if n == 0 {

@@ -1,4 +1,5 @@
-use crate::{check_overlay_status, BuildMsg, Step, WinBuilderApp};
+use crate::{check_overlay_status, recovery_cache_status, BuildMsg, Step, WinBuilderApp};
+use std::sync::atomic::Ordering;
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Id, Order,
     Pos2, Rect, RichText, Rounding, Sense, Stroke, UiBuilder, Vec2, ViewportCommand,
@@ -307,6 +308,14 @@ impl eframe::App for WinBuilderApp {
                             self.status_log.push(text);
                         }
                     }
+                    BuildMsg::Paused => {
+                        self.status_log.push(
+                            "[PAUSED] Build paused. Click Resume Build to continue.".into(),
+                        );
+                        self.current_status =
+                            "Build paused. Click Resume Build to continue.".into();
+                        self.step = Step::Paused;
+                    }
                     BuildMsg::Completed(path) => {
                         self.current_step_num = 7;
                         self.status_log
@@ -408,6 +417,7 @@ impl eframe::App for WinBuilderApp {
                 let (next_label, next_enabled) = match self.step {
                     Step::Confirm => ("Continue", true),
                     Step::Building => ("Building...", false),
+                    Step::Paused => ("Resume Build", true),
                     Step::Done => ("Build Again", true),
                     Step::Error(_) => ("Retry Build", true),
                 };
@@ -438,7 +448,7 @@ impl eframe::App for WinBuilderApp {
                 );
                 if next_enabled && next_resp.clicked() {
                     match self.step {
-                        Step::Confirm | Step::Error(_) => self.start_build(),
+                        Step::Confirm | Step::Error(_) | Step::Paused => self.start_build(),
                         Step::Done => self.step = Step::Confirm,
                         Step::Building => {}
                     }
@@ -446,6 +456,7 @@ impl eframe::App for WinBuilderApp {
 
                 let cancel_label = match self.step {
                     Step::Done => "Close installer",
+                    Step::Building => "Pause Build",
                     _ => "Cancel",
                 };
                 let cancel_resp =
@@ -467,7 +478,14 @@ impl eframe::App for WinBuilderApp {
                     INK_PRIMARY,
                 );
                 if cancel_resp.clicked() {
-                    std::process::exit(0);
+                    if matches!(self.step, Step::Building) {
+                        if let Some(flag) = &self.pause_flag {
+                            flag.store(true, Ordering::Relaxed);
+                            self.current_status = "Pausing build...".into();
+                        }
+                    } else {
+                        std::process::exit(0);
+                    }
                 }
             });
 
@@ -543,6 +561,7 @@ fn render_launcher_top_bar(
                 elapsed
             )
         }
+        Step::Paused => "GBOS X86 Windows Builder  •  Paused".to_owned(),
         Step::Done => "GBOS X86 Windows Builder  •  Completed".to_owned(),
         Step::Error(_) => "GBOS X86 Windows Builder  •  Attention Needed".to_owned(),
     };
@@ -728,7 +747,7 @@ fn render_sidebar(app: &WinBuilderApp, ctx: &egui::Context, ui: &mut egui::Ui) {
 
     let active_idx: usize = match app.step {
         Step::Confirm => 0,
-        Step::Building => match app.current_step_num {
+        Step::Building | Step::Paused => match app.current_step_num {
             0 | 1 => 1,
             2 | 3 => 2,
             4 => 3,
@@ -910,6 +929,10 @@ fn render_main_content(
             "Building gbOS86 USB image",
             (app.current_step_num as f32 / 7.0).clamp(0.18, 0.95),
         ),
+        Step::Paused => (
+            "Build paused - click Resume Build to continue",
+            (app.current_step_num as f32 / 7.0).clamp(0.18, 0.95),
+        ),
         Step::Done => ("gbOS86 image build completed", 1.0_f32),
         Step::Error(_) => ("Build interrupted with an error", 0.55_f32),
     };
@@ -963,6 +986,34 @@ fn render_main_content(
                                 .font(FontId::proportional(12.0))
                                 .strong()
                                 .color(badge_fg),
+                        );
+                    });
+                });
+
+            ui.add_space(8.0);
+
+            let (rec_ok, rec_msg) = recovery_cache_status(&app.output_dir);
+            let (rec_bg, rec_border, rec_fg) = if rec_ok {
+                (OK_BG, OK_BORDER, OK_FG)
+            } else {
+                (CARD_TINT, ACCENT_SOFT, INK_SECONDARY)
+            };
+            egui::Frame::none()
+                .fill(rec_bg)
+                .stroke(Stroke::new(1.0_f32, rec_border))
+                .rounding(Rounding::same(PILL_RADIUS))
+                .inner_margin(Vec2::new(14.0, 8.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 4.2, rec_fg);
+                        ui.label(
+                            RichText::new(&rec_msg)
+                                .font(FontId::proportional(12.0))
+                                .strong()
+                                .color(rec_fg),
                         );
                     });
                 });
@@ -1081,6 +1132,34 @@ fn render_main_content(
                     .size(12.0)
                     .color(INK_SECONDARY),
                 );
+            }
+        }
+
+        Step::Paused => {
+            ui.label(
+                RichText::new(
+                    "Build is paused. Downloaded files and the partial download are kept. Click Resume Build to continue from the saved point.",
+                )
+                .font(FontId::proportional(12.5))
+                .color(INK_SECONDARY),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut prefs.show_logs_continuously,
+                    RichText::new(format!("Live log stream ({} lines)", app.status_log.len()))
+                        .size(11.5)
+                        .color(INK_SECONDARY),
+                );
+                ui.add_space(12.0);
+                render_copy_log_button(app, ctx, prefs, ui);
+            });
+
+            ui.add_space(8.0);
+
+            if prefs.show_logs_continuously {
+                render_log_console(app, ctx, prefs, ui, 200.0, false);
             }
         }
 
@@ -1251,6 +1330,8 @@ fn render_log_console(
                         let is_latest = is_building && idx + 1 == total_lines;
                         let col = if line.starts_with("[ERROR]") {
                             ERR_FG
+                        } else if line.starts_with("[PAUSED]") {
+                            ACCENT_PLUM
                         } else if line.starts_with("[Step ") {
                             ACCENT_PLUM
                         } else if line.starts_with("Downloading ") {

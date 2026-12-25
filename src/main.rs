@@ -10,23 +10,50 @@ use chrono::Local;
 use downloader::{download_and_verify, DownloadSpec};
 use reqwest::blocking::Client;
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 use zip::ZipArchive;
+
+#[derive(Debug)]
+pub struct Paused;
+
+impl fmt::Display for Paused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Build paused by user")
+    }
+}
+
+impl std::error::Error for Paused {}
+
+pub fn check_pause(pause: &AtomicBool) -> Result<()> {
+    if pause.load(Ordering::Relaxed) {
+        bail!(Paused);
+    }
+    Ok(())
+}
+
+pub fn is_paused(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Paused>().is_some()
+}
 
 #[derive(PartialEq)]
 pub enum Step {
     Confirm,
     Building,
+    Paused,
     Done,
     Error(String),
 }
 
 pub enum BuildMsg {
     Progress(String),
+    Paused,
     Completed(PathBuf),
     Failed(String),
 }
@@ -38,6 +65,7 @@ pub struct WinBuilderApp {
     pub current_status: String,
     pub current_step_num: usize,
     pub rx: Option<Receiver<BuildMsg>>,
+    pub pause_flag: Option<Arc<AtomicBool>>,
     pub finished_image: Option<PathBuf>,
 }
 
@@ -51,6 +79,7 @@ impl Default for WinBuilderApp {
             current_status: "Ready to build.".into(),
             current_step_num: 0,
             rx: None,
+            pause_flag: None,
             finished_image: None,
         }
     }
@@ -66,6 +95,8 @@ impl WinBuilderApp {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         let out_dir = self.output_dir.clone();
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        self.pause_flag = Some(pause_flag.clone());
 
         thread::spawn(move || {
             let (prog_tx, prog_rx) = mpsc::channel::<String>();
@@ -76,9 +107,12 @@ impl WinBuilderApp {
                 }
             });
 
-            match run_build_pipeline(out_dir, prog_tx) {
-                Ok(path) => {
+            match run_build_pipeline(out_dir, prog_tx, pause_flag) {
+                Ok(Some(path)) => {
                     let _ = tx.send(BuildMsg::Completed(path));
+                }
+                Ok(None) => {
+                    let _ = tx.send(BuildMsg::Paused);
                 }
                 Err(e) => {
                     let _ = tx.send(BuildMsg::Failed(format!("{:#}", e)));
@@ -88,7 +122,24 @@ impl WinBuilderApp {
     }
 }
 
-pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Result<PathBuf> {
+pub fn run_build_pipeline(
+    out_dir: PathBuf,
+    prog_tx: mpsc::Sender<String>,
+    pause: Arc<AtomicBool>,
+) -> Result<Option<PathBuf>> {
+    match run_build_pipeline_inner(out_dir, prog_tx, &pause) {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if is_paused(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn run_build_pipeline_inner(
+    out_dir: PathBuf,
+    prog_tx: mpsc::Sender<String>,
+    pause: &Arc<AtomicBool>,
+) -> Result<PathBuf> {
+                check_pause(pause)?;
                 let client = Client::builder()
                     .user_agent("gbos86-winbuilder/0.1")
                     .build()?;
@@ -99,7 +150,8 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
 
                 // Step 1: Pull fresh upstream repo and apply custom overlay
                 let _ = prog_tx.send("[Step 1/7] Pulling latest gbOS86 repository from GitHub...".into());
-                let repo_root = find_or_download_repo(&client, &dl_dir, &cache_dir, &prog_tx)?;
+                let repo_root = find_or_download_repo(&client, &dl_dir, &cache_dir, &prog_tx, pause)?;
+                check_pause(pause)?;
                 let usb_stage = cache_dir.join("usb_stage");
                 if usb_stage.exists() {
                     let _ = fs::remove_dir_all(&usb_stage);
@@ -177,14 +229,25 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                 );
 
                 // Step 2: Google Recovery Image
+                check_pause(pause)?;
                 let _ = prog_tx.send("[Step 2/7] Checking Google Recovery Image (7.7 GB)...".into());
+                let cached_recovery = dl_dir.join("recovery.zip");
+                let partial_recovery = dl_dir.join("recovery.zip.part");
+                if cached_recovery.is_file() {
+                    let _ = prog_tx.send("Recovery image is already downloaded. Verifying cached file...".into());
+                } else if partial_recovery.is_file() {
+                    let _ = prog_tx.send("Found a partial recovery image download. Resuming from saved bytes...".into());
+                } else {
+                    let _ = prog_tx.send("Recovery image is not downloaded yet. Starting download...".into());
+                }
                 let google_spec = DownloadSpec {
                     name: "Google Recovery Image (7.7 GB)",
                     url: Box::leak(google_url.into_boxed_str()),
                     expected_sha256: Box::leak(google_sha.into_boxed_str()),
                     filename: "recovery.zip",
                 };
-                let recovery_zip = download_and_verify(&client, &google_spec, &dl_dir, &prog_tx)?;
+                let recovery_zip =
+                    download_and_verify(&client, &google_spec, &dl_dir, &prog_tx, pause)?;
 
                 // Step 3: Resolve live busybox-static URL & download payloads
                 let _ = prog_tx.send("[Step 3/7] Resolving busybox-static & downloading payloads...".into());
@@ -196,7 +259,7 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                     expected_sha256: Box::leak(busybox_sha.into_boxed_str()),
                     filename: "busybox-static.deb",
                 };
-                let busybox_deb = download_and_verify(&client, &bb_spec, &dl_dir, &prog_tx)?;
+                let busybox_deb = download_and_verify(&client, &bb_spec, &dl_dir, &prog_tx, pause)?;
 
                 let mods_spec = DownloadSpec {
                     name: "Kernel Modules",
@@ -204,7 +267,7 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                     expected_sha256: Box::leak(mods_sha.into_boxed_str()),
                     filename: "gbos86-modules.tar.xz",
                 };
-                let mods_tar = download_and_verify(&client, &mods_spec, &dl_dir, &prog_tx)?;
+                let mods_tar = download_and_verify(&client, &mods_spec, &dl_dir, &prog_tx, pause)?;
 
                 let fw_spec = DownloadSpec {
                     name: "Hardware Firmware",
@@ -212,7 +275,7 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                     expected_sha256: Box::leak(fw_sha.into_boxed_str()),
                     filename: "gbos86-firmware.tar.xz",
                 };
-                let fw_tar = download_and_verify(&client, &fw_spec, &dl_dir, &prog_tx)?;
+                let fw_tar = download_and_verify(&client, &fw_spec, &dl_dir, &prog_tx, pause)?;
 
                 let swr_spec = DownloadSpec {
                     name: "SwiftShader Vulkan Driver",
@@ -220,7 +283,7 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                     expected_sha256: Box::leak(swr_sha.into_boxed_str()),
                     filename: "gbos86-swr.tar.xz",
                 };
-                let swr_tar = download_and_verify(&client, &swr_spec, &dl_dir, &prog_tx)?;
+                let swr_tar = download_and_verify(&client, &swr_spec, &dl_dir, &prog_tx, pause)?;
 
                 let ksu_apk_spec = DownloadSpec {
                     name: "KernelSU Manager APK",
@@ -228,7 +291,7 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                     expected_sha256: Box::leak(ksu_apk_sha.into_boxed_str()),
                     filename: "manager.apk",
                 };
-                let ksu_apk = download_and_verify(&client, &ksu_apk_spec, &dl_dir, &prog_tx)?;
+                let ksu_apk = download_and_verify(&client, &ksu_apk_spec, &dl_dir, &prog_tx, pause)?;
 
                 let ksud_spec = DownloadSpec {
                     name: "KernelSU Daemon (ksud)",
@@ -236,7 +299,7 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                     expected_sha256: Box::leak(ksud_sha.into_boxed_str()),
                     filename: "ksud",
                 };
-                let ksud_bin = download_and_verify(&client, &ksud_spec, &dl_dir, &prog_tx)?;
+                let ksud_bin = download_and_verify(&client, &ksud_spec, &dl_dir, &prog_tx, pause)?;
 
                 let upd_spec = DownloadSpec {
                     name: "gbOS86 Updater APK",
@@ -244,9 +307,10 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                     expected_sha256: Box::leak(upd_sha.into_boxed_str()),
                     filename: "gbos86-updater.apk",
                 };
-                let upd_apk = download_and_verify(&client, &upd_spec, &dl_dir, &prog_tx)?;
+                let upd_apk = download_and_verify(&client, &upd_spec, &dl_dir, &prog_tx, pause)?;
 
                 // Step 4: Unpack archives
+                check_pause(pause)?;
                 let _ = prog_tx.send("[Step 4/7] Unpacking modules, firmware, SwiftShader & busybox...".into());
                 unpack_tar_xz(&mods_tar, &usb_stage)?;
                 unpack_tar_xz(&fw_tar, &usb_stage)?;
@@ -275,6 +339,7 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                 extract_busybox_from_deb(&busybox_deb, &busybox_bin)?;
 
                 // Step 5: Stream 6 partitions into super.img and generate super.layout
+                check_pause(pause)?;
                 let super_path = cache_dir.join("super.img");
                 let layout_path = cache_dir.join("super.layout");
                 let super_valid = super_path.exists()
@@ -298,10 +363,12 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                         &super_path,
                         &layout_path,
                         &prog_tx,
+                        pause,
                     )?;
                 }
 
                 // Step 6: Build final GPT + FAT32 disk image
+                check_pause(pause)?;
                 let date_str = Local::now().format("%Y%m%d").to_string();
                 let final_img = out_dir.join(format!("gbOS86-{}.img", date_str));
                 let boot_efi = usb_stage.join("out").join("BOOTX64.EFI");
@@ -310,7 +377,7 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                     "[Step 6/7] Building GPT + FAT32 disk image ({})...",
                     final_img.display()
                 ));
-                image::create_standard_image(
+                let image_result = image::create_standard_image(
                     &final_img,
                     &boot_efi,
                     &super_path,
@@ -318,7 +385,17 @@ pub fn run_build_pipeline(out_dir: PathBuf, prog_tx: mpsc::Sender<String>) -> Re
                     &usb_stage,
                     &busybox_bin,
                     &prog_tx,
-                )?;
+                    pause,
+                );
+                if let Err(e) = image_result {
+                    if is_paused(&e) {
+                        let _ = fs::remove_file(&final_img);
+                        let _ = prog_tx.send(
+                            "Paused image build. Partial image file was removed.".into(),
+                        );
+                    }
+                    return Err(e);
+                }
 
                 // Step 7: Done
                 let _ = prog_tx.send("[Step 7/7] Finished! Image is ready to flash.".into());
@@ -523,12 +600,43 @@ fn resolve_debian_busybox(client: &Client, prog_tx: &mpsc::Sender<String>) -> Re
     Ok((full_url, sha256.unwrap_or_default()))
 }
 
+pub fn recovery_cache_status(out_dir: &Path) -> (bool, String) {
+    let dl_dir = out_dir.join("gbos86-cache").join("dl");
+    let final_path = dl_dir.join("recovery.zip");
+    let part_path = dl_dir.join("recovery.zip.part");
+    if let Ok(meta) = fs::metadata(&final_path) {
+        if meta.len() > 0 {
+            return (
+                true,
+                format!(
+                    "Recovery image already downloaded ({:.2} GB) - download will be skipped",
+                    meta.len() as f64 / 1_073_741_824.0
+                ),
+            );
+        }
+    }
+    if let Ok(meta) = fs::metadata(&part_path) {
+        if meta.len() > 0 {
+            return (
+                false,
+                format!(
+                    "Recovery image partial download ({:.2} GB) - build resumes from here",
+                    meta.len() as f64 / 1_073_741_824.0
+                ),
+            );
+        }
+    }
+    (false, "Recovery image not downloaded yet (7.7 GB)".into())
+}
+
 fn find_or_download_repo(
     client: &Client,
     dl_dir: &Path,
     cache_dir: &Path,
     prog_tx: &mpsc::Sender<String>,
+    pause: &AtomicBool,
 ) -> Result<PathBuf> {
+    check_pause(pause)?;
     let zip_cache = dl_dir.join("gbos-x86-main.zip");
     if zip_cache.exists() {
         let _ = fs::remove_file(&zip_cache);
@@ -540,7 +648,7 @@ fn find_or_download_repo(
         expected_sha256: "",
         filename: "gbos-x86-main.zip",
     };
-    let repo_zip = download_and_verify(client, &repo_spec, dl_dir, prog_tx)?;
+    let repo_zip = download_and_verify(client, &repo_spec, dl_dir, prog_tx, pause)?;
     let _ = prog_tx.send("Extracting upstream repository files...".into());
     unpack_zip(&repo_zip, cache_dir)
 }
@@ -690,11 +798,15 @@ fn main() -> eframe::Result<()> {
                 println!("{}", msg);
             }
         });
-        let res = run_build_pipeline(out_dir, tx);
+        let res = run_build_pipeline(out_dir, tx, Arc::new(AtomicBool::new(false)));
         let _ = printer.join();
         match res {
-            Ok(path) => {
+            Ok(Some(path)) => {
                 println!("[DONE] Image ready: {}", path.display());
+                std::process::exit(0);
+            }
+            Ok(None) => {
+                println!("[PAUSED] Build paused.");
                 std::process::exit(0);
             }
             Err(e) => {

@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 pub struct DownloadSpec {
@@ -19,7 +20,9 @@ pub fn download_and_verify(
     spec: &DownloadSpec,
     cache_dir: &Path,
     progress_tx: &Sender<String>,
+    pause: &AtomicBool,
 ) -> Result<std::path::PathBuf> {
+    crate::check_pause(pause)?;
     fs::create_dir_all(cache_dir)?;
     let part_path = cache_dir.join(format!("{}.part", spec.filename));
     let final_path = cache_dir.join(spec.filename);
@@ -31,6 +34,8 @@ pub fn download_and_verify(
         }
         fs::remove_file(&final_path)?;
     }
+
+    crate::check_pause(pause)?;
 
     let mut existing_len = if part_path.exists() {
         part_path.metadata()?.len()
@@ -83,6 +88,17 @@ pub fn download_and_verify(
         }
         file.write_all(&buf[..n])?;
         downloaded += n as u64;
+
+        if pause.load(Ordering::Relaxed) {
+            file.flush()?;
+            drop(file);
+            let _ = progress_tx.send(format!(
+                "Paused download of {} at {:.1} MB. Partial file is kept for resume.",
+                spec.name,
+                downloaded as f64 / 1_048_576.0
+            ));
+            bail!(crate::Paused);
+        }
 
         if total_size > 0 {
             let pct = ((downloaded * 100) / total_size) as u8;

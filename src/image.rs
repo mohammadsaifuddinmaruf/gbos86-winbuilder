@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::sync::atomic::AtomicBool;
 use fatfs::{format_volume, FileSystem, FormatVolumeOptions, FsOptions};
 use fscommon::{BufStream, StreamSlice};
 use gpt::disk::LogicalBlockSize;
@@ -6,7 +7,7 @@ use gpt::mbr::ProtectiveMBR;
 use gpt::partition_types;
 use gpt::GptConfig;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::mpsc::Sender;
 
@@ -25,7 +26,9 @@ pub fn create_standard_image(
     repo_usb_dir: &Path,
     busybox_bin: &Path,
     progress_tx: &Sender<String>,
+    pause: &AtomicBool,
 ) -> Result<()> {
+    crate::check_pause(pause)?;
     let _ = progress_tx.send("Allocating GPT disk image...".into());
     let total_bytes = TOTAL_SECTORS * SECTOR_SIZE;
     let mut file = OpenOptions::new()
@@ -65,6 +68,7 @@ pub fn create_standard_image(
 
     let mut raw_img = disk.write()?;
     let mut copy_buf = vec![0u8; 8 * 1024 * 1024];
+    crate::check_pause(pause)?;
 
     // Format and populate Partition 1 (EFI)
     let _ = progress_tx.send("Formatting EFI partition (FAT32)...".into());
@@ -85,9 +89,10 @@ pub fn create_standard_image(
         let boot_dir = efi_dir.create_dir("BOOT")?;
 
         let mut dest_efi = boot_dir.create_file("BOOTX64.EFI")?;
-        copy_host_file(bootx64_efi, &mut dest_efi, &mut copy_buf)?;
+        copy_host_file(bootx64_efi, &mut dest_efi, &mut copy_buf, pause)?;
     }
 
+    crate::check_pause(pause)?;
     // Format and populate Partition 2 (GBOS)
     let _ = progress_tx.send("Formatting GBOS partition and copying system files...".into());
     {
@@ -107,16 +112,16 @@ pub fn create_standard_image(
 
         let _ = progress_tx.send("Writing super.img and super.layout into GBOS partition...".into());
         let mut dest_super = gbos_dir.create_file("super.img")?;
-        copy_host_file(super_img, &mut dest_super, &mut copy_buf)?;
+        copy_host_file(super_img, &mut dest_super, &mut copy_buf, pause)?;
 
         let mut dest_layout = gbos_dir.create_file("super.layout")?;
-        copy_host_file(super_layout, &mut dest_layout, &mut copy_buf)?;
+        copy_host_file(super_layout, &mut dest_layout, &mut copy_buf, pause)?;
 
         let mut dest_bb = gbos_dir.create_file("busybox")?;
-        copy_host_file(busybox_bin, &mut dest_bb, &mut copy_buf)?;
+        copy_host_file(busybox_bin, &mut dest_bb, &mut copy_buf, pause)?;
 
         let _ = progress_tx.send("Copying modules, firmware, and boot scripts...".into());
-        copy_host_dir_to_fat(repo_usb_dir, &gbos_dir, &mut copy_buf)?;
+        copy_host_dir_to_fat(repo_usb_dir, &gbos_dir, &mut copy_buf, pause)?;
     }
 
     raw_img.flush()?;
@@ -127,8 +132,10 @@ fn copy_host_dir_to_fat<'a, IO: fatfs::ReadWriteSeek>(
     src_dir: &Path,
     fat_dir: &fatfs::Dir<'a, IO>,
     buf: &mut [u8],
-) -> io::Result<()> {
+    pause: &AtomicBool,
+) -> Result<()> {
     for entry in fs::read_dir(src_dir)? {
+        crate::check_pause(pause)?;
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         if name == "out" {
@@ -137,18 +144,24 @@ fn copy_host_dir_to_fat<'a, IO: fatfs::ReadWriteSeek>(
         let path = entry.path();
         if path.is_dir() {
             let sub_fat_dir = fat_dir.create_dir(&name)?;
-            copy_host_dir_to_fat(&path, &sub_fat_dir, buf)?;
+            copy_host_dir_to_fat(&path, &sub_fat_dir, buf, pause)?;
         } else {
             let mut dst_file = fat_dir.create_file(&name)?;
-            copy_host_file(&path, &mut dst_file, buf)?;
+            copy_host_file(&path, &mut dst_file, buf, pause)?;
         }
     }
     Ok(())
 }
 
-fn copy_host_file<W: Write>(src_path: &Path, dst: &mut W, buf: &mut [u8]) -> io::Result<()> {
+fn copy_host_file<W: Write>(
+    src_path: &Path,
+    dst: &mut W,
+    buf: &mut [u8],
+    pause: &AtomicBool,
+) -> Result<()> {
     let mut src = File::open(src_path)?;
     loop {
+        crate::check_pause(pause)?;
         let n = src.read(buf)?;
         if n == 0 {
             break;
