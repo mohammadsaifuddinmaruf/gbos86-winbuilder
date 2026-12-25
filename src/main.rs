@@ -324,16 +324,16 @@ fn run_build_pipeline_inner(
                         let entry = entry?;
                         let fname = entry.file_name().to_string_lossy().to_string();
                         if fname.starts_with("sof-hda-generic") && fname.ends_with(".tplg") {
-                            fs::copy(entry.path(), ace_dir.join(&fname))?;
+                            copy_file(&entry.path(), &ace_dir.join(&fname))?;
                         }
                     }
                 }
 
                 let ksu_dir = usb_stage.join("ksu");
                 fs::create_dir_all(&ksu_dir)?;
-                fs::copy(&ksu_apk, ksu_dir.join("manager.apk"))?;
-                fs::copy(&ksud_bin, ksu_dir.join("ksud"))?;
-                fs::copy(&upd_apk, usb_stage.join("gbos86-updater.apk"))?;
+                copy_file(&ksu_apk, &ksu_dir.join("manager.apk"))?;
+                copy_file(&ksud_bin, &ksu_dir.join("ksud"))?;
+                copy_file(&upd_apk, &usb_stage.join("gbos86-updater.apk"))?;
 
                 let busybox_bin = cache_dir.join("busybox");
                 extract_busybox_from_deb(&busybox_deb, &busybox_bin)?;
@@ -657,6 +657,10 @@ fn unpack_tar_xz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
     let file = File::open(archive_path)?;
     let decompressor = xz2::read::XzDecoder::new(file);
     let mut archive = tar::Archive::new(decompressor);
+    // FUSE volumes (e.g. macFUSE) can reject utimensat/mtime changes.
+    // Do not fail the whole build just because mtime cannot be set.
+    archive.set_preserve_mtime(false);
+    archive.set_preserve_permissions(false);
     archive.unpack(dest_dir)?;
     Ok(())
 }
