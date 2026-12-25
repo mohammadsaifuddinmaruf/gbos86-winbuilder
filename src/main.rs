@@ -654,14 +654,49 @@ fn find_or_download_repo(
 }
 
 fn unpack_tar_xz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
+    // Extract manually so we never call chmod/chown/utimensat.
+    // Those calls fail on some FUSE volumes (e.g. macFUSE) with EPERM.
     let file = File::open(archive_path)?;
     let decompressor = xz2::read::XzDecoder::new(file);
     let mut archive = tar::Archive::new(decompressor);
-    // FUSE volumes (e.g. macFUSE) can reject utimensat/mtime changes.
-    // Do not fail the whole build just because mtime cannot be set.
-    archive.set_preserve_mtime(false);
-    archive.set_preserve_permissions(false);
-    archive.unpack(dest_dir)?;
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let rel = entry.path()?;
+        // Safety: skip absolute or escaping paths.
+        if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            continue;
+        }
+        let dst = dest_dir.join(&rel);
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            fs::create_dir_all(&dst)?;
+        } else if kind.is_file() {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = File::create(&dst)?;
+            io::copy(&mut entry, &mut out)?;
+            out.flush()?;
+        } else if kind.is_symlink() {
+            if let Some(link) = entry.link_name()? {
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let _ = fs::remove_file(&dst);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&*link, &dst)?;
+            }
+        } else if kind.is_hard_link() {
+            if let Some(link) = entry.link_name()? {
+                let src = dest_dir.join(&*link);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let _ = fs::remove_file(&dst);
+                let _ = fs::hard_link(&src, &dst);
+            }
+        }
+    }
     Ok(())
 }
 
