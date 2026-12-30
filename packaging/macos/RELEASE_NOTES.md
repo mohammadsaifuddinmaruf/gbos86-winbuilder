@@ -1,10 +1,10 @@
-# gbOS86 Builder for macOS v0.1.2
+# gbOS86 Builder for macOS v0.1.6
 
 macOS build of gbos86-winbuilder (based on upstream v0.1.2).
 
 ## Download
 
-- `gbos86-winbuilder-macos-v0.1.2.zip` — `gbOS86 Builder.app`, universal binary (Intel x86_64 + Apple Silicon arm64).
+- `gbos86-winbuilder-macos-v0.1.6.zip` — `gbOS86 Builder.app`, universal binary (Intel x86_64 + Apple Silicon arm64).
 
 ## Install and run
 
@@ -15,20 +15,15 @@ macOS build of gbos86-winbuilder (based on upstream v0.1.2).
 
 The output `.img` is the same bootable gbOS86 USB installer image that the Windows build makes. The build needs about 25 GB of free disk space and an internet connection.
 
-## macOS changes from upstream
+## Changes in this release
 
-- Build script skips the Windows resource step on macOS; `winres` is now a Windows-only build dependency.
-- Fonts fall back to system macOS fonts (SF Pro / SF Mono / Arial).
-- "I need help" opens the issue tracker and "Open output folder" opens Finder with `open` instead of Windows tools.
-- App bundle finds the bundled `overlay/` folder in `Contents/Resources/overlay`.
-- Default output folder is the user's home folder when the app is started from Finder.
-- File copies use a plain read/write stream. This fixes "Operation not permitted (os error 1)" when the output folder is on a macFUSE volume (for example, some external drives).
-- Optional command line mode for testing: `gbOS86 Builder.app/Contents/MacOS/gbos86-winbuilder --headless <output-folder>` runs the same build pipeline and prints the log to the terminal.
-- New `packaging/macos/` folder: app bundle script, `Info.plist`, icon generator and `.icns` icon.
+- Fix: the firmware archive was skipped during Step 4. `apply_custom_overlay()` creates `usb_stage/firmware` early, so the old `is_dir()` check always skipped the unpack and the SOF audio firmware images were missing. Step 4 now uses a `.fw_unpacked` marker and copies the custom Wi-Fi ucode again after the unpack.
+- Update: `overlay/hook.sh` is now the current upstream `usb/hook.sh`, with the winbuilder bind-mount block for the patched `libhoudini.so` kept. This brings in newer upstream fixes, including audio mixer/audio_config setup for more laptops.
+- Resume: the builder reuses the cached upstream repository and the cached USB stage from an earlier run.
+- Progress: the app now shows messages for file copies into the FAT partition, with a percent line for large files.
 
 ## Checks done before publish
 
-- Full build ran on macOS 26.6.1 (Intel x86_64) and passed: repo download, Google recovery download (7.44 GB), all payload downloads and SHA-256 checks, `super.img` packing (6 partitions, 3.79 GB) and `super.layout`, GPT + FAT32 image write.
-- The final `gbOS86-20261225.img` (6,712,983,552 bytes) mounts read-only on macOS with an EFI partition (contains `EFI/BOOT/BOOTX64.EFI`) and a GBOS partition (contains `super.img`, `super.layout`, `busybox`, `hook.sh`, `patched/libhoudini.so`, `firmware/iwlwifi-Qu-c0-jf-b0-77.ucode`).
-- Step 1 (repo extract + overlay) was tested on a macFUSE drive after the copy fix.
-- The image was not booted on real gbOS86 hardware in this test.
+- `cargo build --release` passed for x86_64 and aarch64; the app bundle contains a universal binary.
+- `overlay/hook.sh` passed `bash -n`.
+- The full image build and boot on real hardware were not tested in this release check.
