@@ -150,14 +150,29 @@ fn run_build_pipeline_inner(
 
                 // Step 1: Pull fresh upstream repo and apply custom overlay
                 let _ = prog_tx.send("[Step 1/7] Pulling latest gbOS86 repository from GitHub...".into());
-                let repo_root = find_or_download_repo(&client, &dl_dir, &cache_dir, &prog_tx, pause)?;
+                let cached_repo = cache_dir.join("gbos-x86-main");
+                let repo_root = if cached_repo.join("lapis").join("BUILD").is_file() {
+                    let _ = prog_tx.send("Reusing cached upstream repository (resume).".into());
+                    cached_repo
+                } else {
+                    find_or_download_repo(&client, &dl_dir, &cache_dir, &prog_tx, pause)?
+                };
                 check_pause(pause)?;
                 let usb_stage = cache_dir.join("usb_stage");
-                if usb_stage.exists() {
-                    let _ = fs::remove_dir_all(&usb_stage);
+                // Resume support: if a previous run already staged usb_stage,
+                // reuse it instead of re-extracting (avoids slow FUSE I/O and
+                // permission errors on macOS volumes).
+                let usb_stage_ready = usb_stage.join("hook.sh").is_file()
+                    && usb_stage.join("modules").join("lib").join("modules").is_dir();
+                if !usb_stage_ready {
+                    if usb_stage.exists() {
+                        let _ = fs::remove_dir_all(&usb_stage);
+                    }
+                    copy_dir_all(&repo_root.join("usb"), &usb_stage)?;
+                    apply_custom_overlay(&usb_stage, &prog_tx)?;
+                } else {
+                    let _ = prog_tx.send("Reusing cached USB stage (resume).".into());
                 }
-                copy_dir_all(&repo_root.join("usb"), &usb_stage)?;
-                apply_custom_overlay(&usb_stage, &prog_tx)?;
 
                 // Read Google Recovery URL & SHA-256 from lapis/BUILD
                 let lapis_build = fs::read_to_string(repo_root.join("lapis").join("BUILD"))
@@ -312,9 +327,29 @@ fn run_build_pipeline_inner(
                 // Step 4: Unpack archives
                 check_pause(pause)?;
                 let _ = prog_tx.send("[Step 4/7] Unpacking modules, firmware, SwiftShader & busybox...".into());
-                unpack_tar_xz(&mods_tar, &usb_stage)?;
-                unpack_tar_xz(&fw_tar, &usb_stage)?;
-                unpack_tar_xz(&swr_tar, &usb_stage)?;
+                if !usb_stage.join("modules").join("lib").join("modules").is_dir() {
+                    unpack_tar_xz(&mods_tar, &usb_stage)?;
+                }
+                // apply_custom_overlay() creates usb_stage/firmware early for the
+                // Wi-Fi ucode, so a plain is_dir() check would always skip the
+                // firmware archive (and with it the SOF audio firmware images).
+                let fw_marker = usb_stage.join(".fw_unpacked");
+                if !fw_marker.is_file() {
+                    unpack_tar_xz(&fw_tar, &usb_stage)?;
+
+                    // The archive must not overwrite the custom Wi-Fi ucode.
+                    let ucode = "iwlwifi-Qu-c0-jf-b0-77.ucode";
+                    let overlay = find_overlay_dir().context("Missing overlay folder")?;
+                    copy_file(
+                        &overlay.join("firmware").join(ucode),
+                        &usb_stage.join("firmware").join(ucode),
+                    )?;
+
+                    fs::write(&fw_marker, b"ok")?;
+                }
+                if !usb_stage.join("patched").join("vulkan.swiftshader.so").is_file() {
+                    unpack_tar_xz(&swr_tar, &usb_stage)?;
+                }
 
                 let ipc4_dir = usb_stage.join("firmware").join("intel").join("sof-ipc4-tplg");
                 let ace_dir = usb_stage.join("firmware").join("intel").join("sof-ace-tplg");
