@@ -89,7 +89,7 @@ pub fn create_standard_image(
         let boot_dir = efi_dir.create_dir("BOOT")?;
 
         let mut dest_efi = boot_dir.create_file("BOOTX64.EFI")?;
-        copy_host_file(bootx64_efi, &mut dest_efi, &mut copy_buf, pause)?;
+        copy_host_file(bootx64_efi, &mut dest_efi, &mut copy_buf, pause, progress_tx, "Copying BOOTX64.EFI")?;
     }
 
     crate::check_pause(pause)?;
@@ -112,16 +112,19 @@ pub fn create_standard_image(
 
         let _ = progress_tx.send("Writing super.img and super.layout into GBOS partition...".into());
         let mut dest_super = gbos_dir.create_file("super.img")?;
-        copy_host_file(super_img, &mut dest_super, &mut copy_buf, pause)?;
+        copy_host_file(super_img, &mut dest_super, &mut copy_buf, pause, progress_tx, "Copying super.img")?;
+        let _ = progress_tx.send("Wrote super.img".into());
 
         let mut dest_layout = gbos_dir.create_file("super.layout")?;
-        copy_host_file(super_layout, &mut dest_layout, &mut copy_buf, pause)?;
+        copy_host_file(super_layout, &mut dest_layout, &mut copy_buf, pause, progress_tx, "Copying super.layout")?;
+        let _ = progress_tx.send("Wrote super.layout".into());
 
         let mut dest_bb = gbos_dir.create_file("busybox")?;
-        copy_host_file(busybox_bin, &mut dest_bb, &mut copy_buf, pause)?;
+        copy_host_file(busybox_bin, &mut dest_bb, &mut copy_buf, pause, progress_tx, "Copying busybox")?;
+        let _ = progress_tx.send("Wrote busybox".into());
 
         let _ = progress_tx.send("Copying modules, firmware, and boot scripts...".into());
-        copy_host_dir_to_fat(repo_usb_dir, &gbos_dir, &mut copy_buf, pause)?;
+        copy_host_dir_to_fat(repo_usb_dir, &gbos_dir, &mut copy_buf, pause, progress_tx)?;
     }
 
     raw_img.flush()?;
@@ -133,6 +136,7 @@ fn copy_host_dir_to_fat<'a, IO: fatfs::ReadWriteSeek>(
     fat_dir: &fatfs::Dir<'a, IO>,
     buf: &mut [u8],
     pause: &AtomicBool,
+    progress_tx: &Sender<String>,
 ) -> Result<()> {
     for entry in fs::read_dir(src_dir)? {
         crate::check_pause(pause)?;
@@ -143,11 +147,12 @@ fn copy_host_dir_to_fat<'a, IO: fatfs::ReadWriteSeek>(
         }
         let path = entry.path();
         if path.is_dir() {
+            let _ = progress_tx.send(format!("Copying {}", name).into());
             let sub_fat_dir = fat_dir.create_dir(&name)?;
-            copy_host_dir_to_fat(&path, &sub_fat_dir, buf, pause)?;
+            copy_host_dir_to_fat(&path, &sub_fat_dir, buf, pause, progress_tx)?;
         } else {
             let mut dst_file = fat_dir.create_file(&name)?;
-            copy_host_file(&path, &mut dst_file, buf, pause)?;
+            copy_host_file(&path, &mut dst_file, buf, pause, progress_tx, &format!("Copying {}", name))?;
         }
     }
     Ok(())
@@ -158,8 +163,13 @@ fn copy_host_file<W: Write>(
     dst: &mut W,
     buf: &mut [u8],
     pause: &AtomicBool,
+    progress_tx: &Sender<String>,
+    label: &str,
 ) -> Result<()> {
     let mut src = File::open(src_path)?;
+    let total_len = src.metadata()?.len();
+    let _ = progress_tx.send(label.to_string().into());
+    let mut total = 0usize;
     loop {
         crate::check_pause(pause)?;
         let n = src.read(buf)?;
@@ -167,6 +177,11 @@ fn copy_host_file<W: Write>(
             break;
         }
         dst.write_all(&buf[..n])?;
+        total += n;
+        if total_len > 0 && total % (256 * 1024 * 1024) == 0 {
+            let pct = (total as f64 / total_len as f64) * 100.0;
+            let _ = progress_tx.send(format!("{}: {:.0}%", label, pct as u32));
+        }
     }
     Ok(())
 }
